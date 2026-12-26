@@ -1,3 +1,4 @@
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -30,6 +31,7 @@ def test_transform_calcula_ccl_brecha_feriados_y_long_format() -> None:
     # GGAL.BA debe quedar descartada y solo deben quedar los ADRs (GGAL, YPF)
     assert set(df_out["Ticker"].unique()) == {"GGAL", "YPF"}
     assert df_out["Date"].dt.tz is None
+    assert df_out["processed_at"].dt.tz is not None
     assert df_out["Dolar_CCL"].isna().sum() == 0
     assert df_out["Dolar_Oficial"].isna().sum() == 0
     assert df_out["Risk_Free_Rate"].isna().sum() == 0
@@ -57,11 +59,42 @@ def test_data_quality_gate_etl() -> None:
     assert len(errores_vacio) == 1
 
 
-def test_load_sqlite_en_directorio_temporal(tmp_path: Path) -> None:
+def test_data_quality_gate_rechaza_risk_free_rate_invalida() -> None:
+    df_ok = etl.transform(_crear_raw_mock())
+
+    df_neg = df_ok.copy()
+    df_neg["Risk_Free_Rate"] = -1.0
+    es_valido_neg, errores_neg = etl.validar_datos_etl(df_neg)
+    assert es_valido_neg is False
+    assert any("Risk_Free_Rate" in err for err in errores_neg)
+
+    df_nan = df_ok.copy()
+    df_nan["Risk_Free_Rate"] = np.nan
+    es_valido_nan, errores_nan = etl.validar_datos_etl(df_nan)
+    assert es_valido_nan is False
+    assert any("Risk_Free_Rate" in err for err in errores_nan)
+
+
+def test_extract_maneja_error_de_red_y_respuesta_vacia(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _raise_network(*args, **kwargs):
+        raise RuntimeError("Timeout en Yahoo Finance")
+
+    monkeypatch.setattr(etl.yf, "download", _raise_network)
+    assert etl.extract() is None
+
+    monkeypatch.setattr(etl.yf, "download", lambda *args, **kwargs: pd.DataFrame())
+    assert etl.extract() is None
+
+
+def test_load_sqlite_y_control_antiguedad(tmp_path: Path) -> None:
     df_ok = etl.transform(_crear_raw_mock())
     db_url = f"sqlite:///{tmp_path / 'test_adr.db'}"
 
+    # Sin tabla previa debe solicitar actualización
+    assert etl.necesita_actualizacion(db_url=db_url, max_age_hours=24) is True
+
     etl.load(df_ok, db_url=db_url)
+    assert etl.necesita_actualizacion(db_url=db_url, max_age_hours=24) is False
 
     engine = create_engine(db_url)
     try:
@@ -70,6 +103,12 @@ def test_load_sqlite_en_directorio_temporal(tmp_path: Path) -> None:
         assert count == len(df_ok)
     finally:
         engine.dispose()
+
+    # Si processed_at supera el TTL debe solicitar refresco
+    df_viejo = df_ok.copy()
+    df_viejo["processed_at"] = datetime.now(UTC) - timedelta(hours=30)
+    etl.load(df_viejo, db_url=db_url)
+    assert etl.necesita_actualizacion(db_url=db_url, max_age_hours=24) is True
 
 
 def test_conversion_moneda_ccl_y_metricas_riesgo() -> None:
@@ -93,7 +132,19 @@ def test_conversion_moneda_ccl_y_metricas_riesgo() -> None:
     assert metricas_planas["sharpe_ratio"] == 0.0
 
 
-def test_markowitz_mantiene_orden_de_tickers_y_suma_uno() -> None:
+def test_max_drawdown_exacto_desde_dia_uno_y_sharpe_con_rf() -> None:
+    precios = pd.Series([100.0, 80.0, 90.0, 110.0])
+    retornos = precios.pct_change()
+
+    m_sin_rf = analytics.calcular_metricas_activo(precios, retornos, risk_free_rate=0.0)
+    m_con_rf = analytics.calcular_metricas_activo(precios, retornos, risk_free_rate=0.05)
+
+    # Caída exacta de 100 -> 80 (-20%) desde el primer día
+    assert m_sin_rf["max_drawdown_pct"] == pytest.approx(-20.0)
+    assert m_con_rf["sharpe_ratio"] < m_sin_rf["sharpe_ratio"]
+
+
+def test_markowitz_mantiene_orden_de_tickers_es_determinista_y_suma_uno() -> None:
     fechas = pd.date_range("2026-01-01", periods=6, freq="D")
     returns_pivot = pd.DataFrame(
         {
@@ -103,12 +154,16 @@ def test_markowitz_mantiene_orden_de_tickers_y_suma_uno() -> None:
         index=fechas,
     )
 
-    opt = analytics.optimizar_portafolio_markowitz(
+    opt_a = analytics.optimizar_portafolio_markowitz(
         returns_pivot, risk_free_rate=0.04, num_portfolios=300, seed=42
     )
-    assert opt["tickers"] == ["YPF", "GGAL"]
-    assert float(np.sum(opt["opt_weights"])) == pytest.approx(1.0)
-    assert opt["opt_vol"] > 0
+    opt_b = analytics.optimizar_portafolio_markowitz(
+        returns_pivot, risk_free_rate=0.04, num_portfolios=300, seed=42
+    )
+    assert opt_a["tickers"] == ["YPF", "GGAL"]
+    assert float(np.sum(opt_a["opt_weights"])) == pytest.approx(1.0)
+    assert opt_a["opt_vol"] > 0
+    assert np.allclose(opt_a["opt_weights"], opt_b["opt_weights"])
 
 
 def test_simulador_whatif_normaliza_pesos_y_valida_cero() -> None:
@@ -145,6 +200,29 @@ def test_construir_alertas_volatilidad() -> None:
     assert {a["ticker"] for a in alertas} == {"GGAL", "YPF"}
     assert "content" in alertas[0]["payload"]
     assert "text" in alertas[0]["payload"]
+
+
+@pytest.mark.parametrize(
+    ("url", "esperado"),
+    [
+        ("https://hooks.slack.com/services/T000/B000/XXXX", True),
+        ("https://discord.com/api/webhooks/123456/abcdef", True),
+        ("https://discordapp.com/api/webhooks/123456/abcdef", True),
+        ("", False),
+        ("http://hooks.slack.com/services/T000/B000/XXXX", False),
+        ("https://169.254.169.254/latest/meta-data/", False),
+        ("https://localhost:8080/api/webhooks/123", False),
+        ("https://hooks.slack.com.evil.com/services/T000/B000/XXXX", False),
+        ("https://discord.com/api/other/endpoint", False),
+    ],
+)
+def test_validar_webhook_url_anti_ssrf(url: str, esperado: bool) -> None:
+    es_valida, mensaje = analytics.validar_webhook_url(url)
+    assert es_valida is esperado
+    if esperado:
+        assert mensaje == ""
+    else:
+        assert mensaje != ""
 
 
 def test_transform_consolida_fechas_duplicadas_por_timezone() -> None:
