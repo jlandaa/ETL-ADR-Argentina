@@ -1,6 +1,7 @@
 import logging
 import os
 import tempfile
+from datetime import UTC, datetime
 
 import matplotlib.pyplot as plt
 import pandas as pd
@@ -8,6 +9,7 @@ import plotly.express as px
 import requests
 import streamlit as st
 from fpdf import FPDF
+from matplotlib.ticker import StrMethodFormatter
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -83,8 +85,9 @@ def calcular_markowitz_cached(returns_pivot: pd.DataFrame, risk_free_rate: float
 
 @st.cache_data
 def generar_tear_sheet(
-    tickers_list: list[str],
+    weights_pct: dict[str, float],
     capital: float,
+    valor_final: float,
     rentabilidad: float,
     df_plot: pd.DataFrame,
     moneda: str,
@@ -101,34 +104,68 @@ def generar_tear_sheet(
         new_y="NEXT",
         align="C",
     )
-    pdf.ln(5)
+    pdf.ln(4)
 
-    pdf.set_font("helvetica", "", 12)
-    pdf.cell(0, 8, f"Activos analizados: {', '.join(tickers_list)}", new_x="LMARGIN", new_y="NEXT")
-    pdf.cell(0, 8, f"Moneda de análisis: {moneda}", new_x="LMARGIN", new_y="NEXT")
-    pdf.cell(0, 8, f"Capital Inicial Simulado: ${capital:,.2f}", new_x="LMARGIN", new_y="NEXT")
-    pdf.cell(0, 8, f"Rentabilidad Acumulada: {rentabilidad:.2f}%", new_x="LMARGIN", new_y="NEXT")
-    pdf.ln(10)
+    fecha_inicio = df_plot["Date"].min().strftime("%Y-%m-%d")
+    fecha_fin = df_plot["Date"].max().strftime("%Y-%m-%d")
+    asignacion_str = " | ".join(f"{t}: {w:.1f}%" for t, w in weights_pct.items())
+
+    pdf.set_font("helvetica", "", 11)
+    resumen_lineas = [
+        f"Período analizado: {fecha_inicio} al {fecha_fin}",
+        f"Composición normalizada: {asignacion_str}",
+        f"Moneda de análisis: {moneda}",
+        f"Capital Inicial Simulado: ${capital:,.2f}",
+        f"Valor Final del Portafolio: ${valor_final:,.2f}",
+        f"Rentabilidad Acumulada: {rentabilidad:+.2f}%",
+    ]
+    for linea in resumen_lineas:
+        pdf.multi_cell(0, 7, linea, new_x="LMARGIN", new_y="NEXT")
+    pdf.ln(6)
 
     col_capital = f"Capital ({moneda})"
     fig, ax = plt.subplots(figsize=(8, 4))
     ax.plot(df_plot["Date"], df_plot[col_capital], color="#00b4d8", linewidth=2)
-    ax.fill_between(df_plot["Date"], df_plot[col_capital], color="#00b4d8", alpha=0.3)
+    ax.fill_between(df_plot["Date"], df_plot[col_capital], color="#00b4d8", alpha=0.25)
+    ax.axhline(
+        capital,
+        color="#64748b",
+        linestyle="--",
+        linewidth=1.2,
+        label=f"Capital inicial (${capital:,.0f})",
+    )
     ax.set_title(f"Evolución del Capital en {moneda}", fontsize=10, loc="left")
+    ax.set_ylim(bottom=0)
+    ax.yaxis.set_major_formatter(StrMethodFormatter("${x:,.0f}"))
+    ax.legend(frameon=False, loc="upper left", fontsize=8)
     ax.grid(True, linestyle="--", alpha=0.5)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
+    fig.autofmt_xdate()
 
     with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as tmpfile:
         tmp_path = tmpfile.name
 
     try:
-        fig.savefig(tmp_path, format="png", bbox_inches="tight")
+        fig.savefig(tmp_path, format="png", dpi=200, bbox_inches="tight")
         pdf.image(tmp_path, x=15, w=180)
     finally:
         plt.close(fig)
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
+
+    pdf.ln(6)
+    pdf.set_font("helvetica", "I", 9)
+    pdf.set_text_color(100, 116, 139)
+    emitido_utc = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
+    pdf.cell(
+        0,
+        6,
+        f"Generado automáticamente por ETL-ADR-Argentina el {emitido_utc}",
+        new_x="LMARGIN",
+        new_y="NEXT",
+        align="R",
+    )
 
     return bytes(pdf.output())
 
@@ -550,9 +587,11 @@ if tickers:
                     delta=f"{total_ret_whatif:.2f}% de Rentabilidad Acumulada",
                 )
 
+                weights_pct = {t: (w / total_weight) * 100 for t, w in custom_weights.items()}
                 pdf_bytes = generar_tear_sheet(
-                    tickers_list=tickers,
+                    weights_pct=weights_pct,
                     capital=initial_capital,
+                    valor_final=final_value,
                     rentabilidad=total_ret_whatif,
                     df_plot=df_portfolio,
                     moneda=currency,
