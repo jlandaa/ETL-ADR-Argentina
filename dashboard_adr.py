@@ -311,9 +311,7 @@ if tickers:
             "(para evitar distorsiones con la tasa US Treasury en USD)."
         )
     else:
-        st.caption(
-            f"Ratio de Sharpe anualizado usando US Treasury 10Y actual ({current_rf:.2f}%)."
-        )
+        st.caption(f"Ratio de Sharpe anualizado usando US Treasury 10Y actual ({current_rf:.2f}%).")
 
     sharpe_rf = 0.0 if show_in_ars else risk_free_usd
     cols = st.columns(len(tickers))
