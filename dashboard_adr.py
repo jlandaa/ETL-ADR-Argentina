@@ -9,9 +9,16 @@ import requests
 import streamlit as st
 from fpdf import FPDF
 from sqlalchemy import create_engine, text
+from sqlalchemy.exc import SQLAlchemyError
 
 import analytics
 import ETL_ADR_Argentina as etl
+
+st.set_page_config(
+    page_title="Análisis de ADRs Argentinos",
+    page_icon="📊",
+    layout="wide",
+)
 
 logging.basicConfig(
     filename="etl_process.log",
@@ -33,46 +40,25 @@ st.markdown(
 
 # 1. Configuración de Base de Datos
 DB_FILE = "adr_argentina.db"
-engine = create_engine(f"sqlite:///{DB_FILE}")
+DB_URL = f"sqlite:///{DB_FILE}"
+DATA_TTL_HOURS = 24
+engine = create_engine(DB_URL)
 
 
-# 2. Lógica de Control de Datos (Auto-ETL) con Logging
-def check_and_run_etl() -> None:
-    table_exists = False
-    if os.path.exists(DB_FILE):
+def _has_existing_market_table() -> bool:
+    if not os.path.exists(DB_FILE):
+        return False
+    try:
         with engine.connect() as conn:
             result = conn.execute(
                 text("SELECT name FROM sqlite_master WHERE type='table' AND name='market_data'")
             )
-            table_exists = result.fetchone() is not None
-
-    if not table_exists:
-        st.warning("📊 Generando base de datos financiera por primera vez...")
-        logging.info("Iniciando proceso ETL automático: no se detectó la base local.")
-
-        raw = etl.extract()
-        if raw is not None:
-            transformed = etl.transform(raw)
-            es_valido, errores = etl.validar_datos_etl(transformed)
-            if not es_valido:
-                st.error(f"Error de calidad de datos: {'; '.join(errores)}")
-                logging.error("Data Quality Gate fallido: %s", errores)
-                st.stop()
-            etl.load(transformed)
-            st.success("✅ Datos procesados y cargados.")
-            logging.info("Proceso ETL finalizado con éxito. Datos cargados en SQLite.")
-        else:
-            st.error("No se pudieron obtener datos de la API.")
-            logging.error("Fallo crítico: no se pudieron extraer datos desde Yahoo Finance.")
-            st.stop()
-    else:
-        logging.info("Verificación de DB exitosa. Inicializando Dashboard.")
+            return result.fetchone() is not None
+    except SQLAlchemyError:
+        return False
 
 
-check_and_run_etl()
-
-
-# 3. Función de carga protegida
+# 2. Funciones cacheadas
 @st.cache_data(ttl=3600)
 def load_data() -> pd.DataFrame:
     query = "SELECT * FROM market_data"
@@ -83,6 +69,16 @@ def load_data() -> pd.DataFrame:
 @st.cache_data
 def convert_df(df_in: pd.DataFrame) -> bytes:
     return df_in.to_csv(index=False).encode("utf-8")
+
+
+@st.cache_data(ttl=3600)
+def calcular_markowitz_cached(returns_pivot: pd.DataFrame, risk_free_rate: float) -> dict:
+    return analytics.optimizar_portafolio_markowitz(
+        returns_pivot=returns_pivot,
+        risk_free_rate=risk_free_rate,
+        num_portfolios=5000,
+        seed=42,
+    )
 
 
 @st.cache_data
@@ -137,6 +133,64 @@ def generar_tear_sheet(
     return bytes(pdf.output())
 
 
+# 3. Lógica de Control de Datos (Auto-ETL y Refresco por Antigüedad)
+def run_etl_update(force: bool = False) -> None:
+    has_table = _has_existing_market_table()
+    needs_refresh = force or etl.necesita_actualizacion(DB_URL, max_age_hours=DATA_TTL_HOURS)
+
+    if not needs_refresh:
+        logging.info("Base de datos vigente (< %dh). Inicializando Dashboard.", DATA_TTL_HOURS)
+        return
+
+    msg = (
+        "🔄 Actualizando cotizaciones desde Yahoo Finance..."
+        if has_table
+        else "📊 Generando base de datos financiera por primera vez..."
+    )
+    with st.spinner(msg):
+        logging.info("Ejecutando pipeline ETL (force=%s, has_table=%s).", force, has_table)
+        raw = etl.extract()
+        if raw is None:
+            logging.error("Fallo en extracción desde Yahoo Finance.")
+            if has_table:
+                st.warning(
+                    "⚠️ No se pudo contactar a Yahoo Finance. "
+                    "Se muestran los últimos datos persistidos en SQLite."
+                )
+                return
+            st.error("No se pudieron obtener datos de la API de Yahoo Finance.")
+            st.stop()
+
+        try:
+            transformed = etl.transform(raw)
+        except ValueError as exc:
+            logging.error("Error de transformación ETL: %s", exc)
+            if has_table:
+                st.warning(f"⚠️ Error al transformar nuevos datos ({exc}). Se conserva la base.")
+                return
+            st.error(f"Error al procesar los datos descargados: {exc}")
+            st.stop()
+
+        es_valido, errores = etl.validar_datos_etl(transformed)
+        if not es_valido:
+            logging.error("Data Quality Gate fallido: %s", errores)
+            if has_table:
+                st.warning(
+                    f"⚠️ Validación de calidad rechazada ({'; '.join(errores)}). "
+                    "Se conserva la última base válida."
+                )
+                return
+            st.error(f"Error de calidad de datos: {'; '.join(errores)}")
+            st.stop()
+
+        etl.load(transformed, db_url=DB_URL)
+        load_data.clear()
+        calcular_markowitz_cached.clear()
+        logging.info("Proceso ETL finalizado con éxito. Datos cargados en SQLite.")
+
+
+run_etl_update()
+
 # --- INTERFAZ DEL DASHBOARD ---
 st.title("📊 Análisis de ADRs Argentinos")
 
@@ -145,6 +199,16 @@ df["Date"] = pd.to_datetime(df["Date"])
 
 # --- CONTROLES EN EL SIDEBAR ---
 st.sidebar.header("⚙️ Filtros del Dashboard")
+
+if "processed_at" in df.columns and not df["processed_at"].dropna().empty:
+    last_sync = pd.to_datetime(df["processed_at"], utc=True, errors="coerce").max()
+    if pd.notna(last_sync):
+        st.sidebar.caption(f"🕒 Última actualización: {last_sync.strftime('%Y-%m-%d %H:%M UTC')}")
+
+if st.sidebar.button("🔄 Actualizar datos ahora"):
+    run_etl_update(force=True)
+    st.rerun()
+
 st.sidebar.subheader("📅 Período de Análisis")
 
 time_filter = st.sidebar.radio(
@@ -158,7 +222,7 @@ df = analytics.filtrar_por_periodo(df, time_filter)
 st.sidebar.markdown("---")
 st.sidebar.subheader("🏢 Activos")
 
-opciones_tickers = df["Ticker"].unique().tolist()
+opciones_tickers = sorted(df["Ticker"].unique().tolist())
 valores_deseados = ["GGAL", "YPF"]
 defaults_validos = [ticker for ticker in valores_deseados if ticker in opciones_tickers]
 
@@ -176,6 +240,9 @@ if tickers:
     show_in_ars = st.sidebar.toggle("💸 Ver precios en Pesos (Efecto CCL)", value=False)
 
     df_filtered, currency = analytics.aplicar_moneda_y_retornos(df_subset, show_in_ars)
+    rf_series = df_filtered["Risk_Free_Rate"].dropna()
+    current_rf = float(rf_series.iloc[-1]) if not rf_series.empty else 0.0
+    risk_free_usd = current_rf / 100
 
     # --- EXPORTACIÓN CSV ---
     st.sidebar.markdown("---")
@@ -197,45 +264,66 @@ if tickers:
     webhook_url = st.sidebar.text_input(
         "URL del Webhook (Discord/Slack)",
         type="password",
-        help="Pega aquí la URL de integración de tu canal.",
+        help="Pega aquí una URL HTTPS oficial de hooks.slack.com o discord.com.",
     )
 
     if st.sidebar.button("🚀 Simular y Enviar Alertas"):
-        if not webhook_url:
-            st.sidebar.error("⚠️ Ingresa una URL de Webhook válida.")
+        url_valida, error_url = analytics.validar_webhook_url(webhook_url)
+        if not url_valida:
+            st.sidebar.error(f"⚠️ {error_url}")
         else:
             alertas = analytics.construir_alertas_volatilidad(
                 df_filtered, umbral_volatilidad, currency
             )
-            alertas_enviadas = 0
-            for alerta in alertas:
-                try:
-                    response = requests.post(webhook_url, json=alerta["payload"], timeout=10)
-                    if response.status_code in (200, 204):
-                        alertas_enviadas += 1
-                    else:
-                        st.sidebar.error(
-                            f"Fallo al enviar {alerta['ticker']}. Código HTTP: "
-                            f"{response.status_code}"
-                        )
-                except requests.exceptions.RequestException as exc:
-                    st.sidebar.error(f"Error de conexión: {exc}")
-
-            if alertas_enviadas > 0:
-                st.sidebar.success(f"✅ {alertas_enviadas} alerta(s) disparada(s) exitosamente.")
-            else:
+            if not alertas:
                 st.sidebar.info(
                     "Tranquilidad en el mercado hoy. Ningún activo superó el umbral de estrés."
                 )
+            else:
+                alertas_enviadas = 0
+                for alerta in alertas:
+                    try:
+                        response = requests.post(
+                            webhook_url.strip(),
+                            json=alerta["payload"],
+                            timeout=10,
+                        )
+                        if response.status_code in (200, 204):
+                            alertas_enviadas += 1
+                        else:
+                            st.sidebar.error(
+                                f"Fallo al enviar {alerta['ticker']}. Código HTTP: "
+                                f"{response.status_code}"
+                            )
+                    except requests.exceptions.RequestException as exc:
+                        st.sidebar.error(f"Error de conexión al enviar {alerta['ticker']}: {exc}")
+
+                if alertas_enviadas > 0:
+                    st.sidebar.success(
+                        f"✅ {alertas_enviadas} alerta(s) disparada(s) exitosamente."
+                    )
 
     # --- MÉTRICAS DE RENDIMIENTO ---
     st.markdown("### 📈 Métricas de Rendimiento")
+    if show_in_ars:
+        st.caption(
+            "Ratio de Sharpe en ARS calculado con tasa libre de riesgo 0% "
+            "(para evitar distorsiones con la tasa US Treasury en USD)."
+        )
+    else:
+        st.caption(
+            f"Ratio de Sharpe anualizado usando US Treasury 10Y actual ({current_rf:.2f}%)."
+        )
+
+    sharpe_rf = 0.0 if show_in_ars else risk_free_usd
     cols = st.columns(len(tickers))
 
     for i, ticker in enumerate(tickers):
         t_data = df_filtered[df_filtered["Ticker"] == ticker].sort_values("Date")
         metricas = analytics.calcular_metricas_activo(
-            t_data["Price_Active"], t_data["Active_Return"]
+            t_data["Price_Active"],
+            t_data["Active_Return"],
+            risk_free_rate=sharpe_rf,
         )
         sharpe = metricas["sharpe_ratio"]
         sharpe_str = f"{sharpe:.4f}" if abs(sharpe) < 0.01 and sharpe != 0 else f"{sharpe:.2f}"
@@ -270,21 +358,23 @@ if tickers:
     st.plotly_chart(fig_price, use_container_width=True)
 
     # --- DISTRIBUCIÓN DE RETORNOS ---
-    min_val = df_filtered["Active_Return"].quantile(0.01)
-    max_val = df_filtered["Active_Return"].quantile(0.99)
+    retornos_validos = df_filtered["Active_Return"].dropna()
+    if not retornos_validos.empty:
+        min_val = retornos_validos.quantile(0.01)
+        max_val = retornos_validos.quantile(0.99)
 
-    fig_ret = px.histogram(
-        df_filtered,
-        x="Active_Return",
-        color="Ticker",
-        marginal="box",
-        title=f"Distribución de Retornos Diarios en {currency} (Zoom 98%)",
-        nbins=100,
-        range_x=[min_val, max_val],
-    )
-    fig_ret.update_layout(barmode="overlay")
-    fig_ret.update_traces(opacity=0.75)
-    st.plotly_chart(fig_ret, use_container_width=True)
+        fig_ret = px.histogram(
+            df_filtered,
+            x="Active_Return",
+            color="Ticker",
+            marginal="box",
+            title=f"Distribución de Retornos Diarios en {currency} (Zoom 98%)",
+            nbins=100,
+            range_x=[min_val, max_val],
+        )
+        fig_ret.update_layout(barmode="overlay")
+        fig_ret.update_traces(opacity=0.75)
+        st.plotly_chart(fig_ret, use_container_width=True)
 
     # --- MATRIZ DE CORRELACIÓN ---
     st.markdown("---")
@@ -306,54 +396,63 @@ if tickers:
     )
     st.plotly_chart(fig_corr, use_container_width=True)
 
-    # --- OPTIMIZADOR DE MARKOWITZ ---
+    # --- OPTIMIZADOR DE MARKOWITZ (SIEMPRE EN USD POR CONSISTENCIA CON TREASURY 10Y) ---
     st.markdown("---")
     st.subheader("🧠 Optimizador de Portafolios (Markowitz)")
 
     if len(tickers) > 1:
-        current_rf = float(df_filtered["Risk_Free_Rate"].dropna().iloc[-1])
-        risk_free_rate = current_rf / 100
         st.caption(
-            f"🏦 Tasa Libre de Riesgo utilizada (US Treasury 10Y actual): **{current_rf:.2f}%**"
+            f"🏦 Tasa Libre de Riesgo utilizada (US Treasury 10Y actual): **{current_rf:.2f}%** "
+            "(optimización calculada en USD para homogeneidad financiera)."
         )
 
-        opt = analytics.optimizar_portafolio_markowitz(
-            returns_pivot=df_pivot,
-            risk_free_rate=risk_free_rate,
-            num_portfolios=5000,
+        df_usd_opt, _ = analytics.aplicar_moneda_y_retornos(df_subset, show_in_ars=False)
+        df_pivot_usd = df_usd_opt.pivot_table(
+            index="Date",
+            columns="Ticker",
+            values="Active_Return",
+            aggfunc="last",
         )
-        results = opt["results"]
 
-        fig_ef = px.scatter(
-            x=results[1, :],
-            y=results[0, :],
-            color=results[2, :],
-            labels={
-                "x": "Riesgo (Volatilidad)",
-                "y": "Retorno Esperado",
-                "color": "Sharpe Ratio",
-            },
-            title="Frontera Eficiente (5000 Simulaciones)",
-            color_continuous_scale="Viridis",
-        )
-        fig_ef.add_scatter(
-            x=[opt["opt_vol"]],
-            y=[opt["opt_ret"]],
-            mode="markers",
-            marker={"color": "red", "size": 14, "symbol": "star"},
-            name="Máximo Sharpe",
-            hoverinfo="skip",
-        )
-        st.plotly_chart(fig_ef, use_container_width=True)
+        try:
+            opt = calcular_markowitz_cached(
+                returns_pivot=df_pivot_usd,
+                risk_free_rate=risk_free_usd,
+            )
+        except ValueError as exc:
+            st.warning(f"⚠️ No se pudo ejecutar la optimización de Markowitz: {exc}")
+        else:
+            results = opt["results"]
+            fig_ef = px.scatter(
+                x=results[1, :],
+                y=results[0, :],
+                color=results[2, :],
+                labels={
+                    "x": "Riesgo (Volatilidad)",
+                    "y": "Retorno Esperado (USD)",
+                    "color": "Sharpe Ratio",
+                },
+                title="Frontera Eficiente en USD (5000 Simulaciones)",
+                color_continuous_scale="Viridis",
+            )
+            fig_ef.add_scatter(
+                x=[opt["opt_vol"]],
+                y=[opt["opt_ret"]],
+                mode="markers",
+                marker={"color": "red", "size": 14, "symbol": "star"},
+                name="Máximo Sharpe",
+                hoverinfo="skip",
+            )
+            st.plotly_chart(fig_ef, use_container_width=True)
 
-        st.write("**Distribución Sugerida de Capital (Para Maximizar el Ratio de Sharpe):**")
-        weights_df = pd.DataFrame(
-            {
-                "Activo": opt["tickers"],
-                "Asignación Sugerida": [f"{w * 100:.1f}%" for w in opt["opt_weights"]],
-            }
-        )
-        st.dataframe(weights_df, hide_index=True)
+            st.write("**Distribución Sugerida de Capital (Para Maximizar el Ratio de Sharpe):**")
+            weights_df = pd.DataFrame(
+                {
+                    "Activo": opt["tickers"],
+                    "Asignación Sugerida": [f"{w * 100:.1f}%" for w in opt["opt_weights"]],
+                }
+            )
+            st.dataframe(weights_df, hide_index=True)
     else:
         st.info(
             "💡 Selecciona al menos dos activos en el menú lateral "
@@ -401,7 +500,7 @@ if tickers:
     with col1:
         st.markdown("#### 1. Configura tu Inversión")
         initial_capital = st.number_input(
-            "Capital Inicial (USD):",
+            f"Capital Inicial ({currency}):",
             min_value=100.0,
             value=10000.0,
             step=1000.0,
@@ -424,45 +523,48 @@ if tickers:
     with col2:
         st.markdown("#### 2. Evolución de tu Capital")
         if valid_portfolio:
-            df_portfolio, final_value, total_ret_whatif = analytics.simular_portafolio_whatif(
-                returns_pivot=df_pivot,
-                weights_dict=custom_weights,
-                initial_capital=initial_capital,
-                currency=currency,
-            )
-
-            col_capital = f"Capital ({currency})"
-            fig_whatif = px.line(
-                df_portfolio,
-                x="Date",
-                y=col_capital,
-                title=f"Proyección de un portafolio de ${initial_capital:,.2f} {currency}",
-            )
-            fig_whatif.update_traces(fill="tozeroy", line_color="#00b4d8")
-            st.plotly_chart(fig_whatif, use_container_width=True)
-
-            st.metric(
-                label=f"Valor Final del Portafolio ({currency})",
-                value=f"${final_value:,.2f}",
-                delta=f"{total_ret_whatif:.2f}% de Rentabilidad Acumulada",
-            )
-
-            pdf_bytes = generar_tear_sheet(
-                tickers_list=tickers,
-                capital=initial_capital,
-                rentabilidad=total_ret_whatif,
-                df_plot=df_portfolio,
-                moneda=currency,
-            )
-
-            with col1:
-                st.markdown("---")
-                st.markdown("**📄 Exportar Simulación**")
-                st.download_button(
-                    label="📥 Descargar Reporte (PDF)",
-                    data=pdf_bytes,
-                    file_name="Reporte_WhatIf_ADRs.pdf",
-                    mime="application/pdf",
+            try:
+                df_portfolio, final_value, total_ret_whatif = analytics.simular_portafolio_whatif(
+                    returns_pivot=df_pivot,
+                    weights_dict=custom_weights,
+                    initial_capital=initial_capital,
+                    currency=currency,
                 )
+            except ValueError as exc:
+                st.warning(f"⚠️ No se pudo simular el portafolio en esta ventana: {exc}")
+            else:
+                col_capital = f"Capital ({currency})"
+                fig_whatif = px.line(
+                    df_portfolio,
+                    x="Date",
+                    y=col_capital,
+                    title=f"Proyección de un portafolio de ${initial_capital:,.2f} {currency}",
+                )
+                fig_whatif.update_traces(fill="tozeroy", line_color="#00b4d8")
+                st.plotly_chart(fig_whatif, use_container_width=True)
+
+                st.metric(
+                    label=f"Valor Final del Portafolio ({currency})",
+                    value=f"${final_value:,.2f}",
+                    delta=f"{total_ret_whatif:.2f}% de Rentabilidad Acumulada",
+                )
+
+                pdf_bytes = generar_tear_sheet(
+                    tickers_list=tickers,
+                    capital=initial_capital,
+                    rentabilidad=total_ret_whatif,
+                    df_plot=df_portfolio,
+                    moneda=currency,
+                )
+
+                with col1:
+                    st.markdown("---")
+                    st.markdown("**📄 Exportar Simulación**")
+                    st.download_button(
+                        label="📥 Descargar Reporte (PDF)",
+                        data=pdf_bytes,
+                        file_name="Reporte_WhatIf_ADRs.pdf",
+                        mime="application/pdf",
+                    )
 else:
     st.warning("Selecciona al menos un ticker para visualizar los datos.")
