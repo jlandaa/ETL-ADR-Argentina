@@ -1,0 +1,19 @@
+# Entornos virtuales y cachés de Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Base de datos generada y logs de ejecución
+adr_argentina.db
+*.db
+etl_process.log
+*.log
+
+# Secretos y archivos del sistema
+.env
+.streamlit/secrets.toml
+.DS_Store
+Thumbs.db
