@@ -1,5 +1,38 @@
+from urllib.parse import urlparse
+
 import numpy as np
 import pandas as pd
+
+ALLOWED_WEBHOOK_HOSTS = {
+    "hooks.slack.com": "/services/",
+    "discord.com": "/api/webhooks/",
+    "discordapp.com": "/api/webhooks/",
+}
+
+
+def validar_webhook_url(url: str) -> tuple[bool, str]:
+    """Valida que la URL sea un Webhook HTTPS oficial de Slack o Discord (anti-SSRF)."""
+    cleaned = url.strip()
+    if not cleaned:
+        return False, "Ingresa una URL de Webhook válida."
+
+    parsed = urlparse(cleaned)
+    if parsed.scheme != "https":
+        return False, "La URL del Webhook debe utilizar HTTPS."
+
+    if parsed.username or parsed.password or parsed.port is not None:
+        return False, "La URL del Webhook no puede incluir credenciales ni puertos personalizados."
+
+    host = (parsed.hostname or "").lower()
+    expected_prefix = ALLOWED_WEBHOOK_HOSTS.get(host)
+    if expected_prefix is None or not parsed.path.startswith(expected_prefix):
+        return (
+            False,
+            "Solo se permiten Webhooks oficiales de Slack (hooks.slack.com) "
+            "o Discord (discord.com).",
+        )
+
+    return True, ""
 
 
 def filtrar_por_periodo(df: pd.DataFrame, time_filter: str) -> pd.DataFrame:
@@ -40,10 +73,15 @@ def aplicar_moneda_y_retornos(df: pd.DataFrame, show_in_ars: bool) -> tuple[pd.D
     return df_out, currency
 
 
-def calcular_metricas_activo(prices: pd.Series, returns: pd.Series) -> dict[str, float]:
+def calcular_metricas_activo(
+    prices: pd.Series,
+    returns: pd.Series,
+    risk_free_rate: float = 0.0,
+) -> dict[str, float]:
     """Calcula retorno total, Ratio de Sharpe anualizado, VaR 95% y Max Drawdown."""
     clean_returns = returns.dropna()
     clean_prices = prices.dropna()
+    clean_prices = clean_prices[clean_prices > 0]
 
     if clean_returns.empty or clean_prices.empty:
         return {
@@ -54,18 +92,17 @@ def calcular_metricas_activo(prices: pd.Series, returns: pd.Series) -> dict[str,
         }
 
     std_dev = float(clean_returns.std())
-    sharpe_ratio = float((clean_returns.mean() / std_dev) * (252**0.5)) if std_dev > 0 else 0.0
+    daily_rf = risk_free_rate / 252
+    excess_mean = float((clean_returns - daily_rf).mean())
+    sharpe_ratio = float((excess_mean / std_dev) * (252**0.5)) if std_dev > 0 else 0.0
 
     first_price = float(clean_prices.iloc[0])
-    total_return_pct = (
-        float((clean_prices.iloc[-1] / first_price - 1) * 100) if first_price > 0 else 0.0
-    )
+    total_return_pct = float((clean_prices.iloc[-1] / first_price - 1) * 100)
 
     var_95_pct = float(clean_returns.quantile(0.05) * 100)
 
-    cumulative_returns = (1 + clean_returns).cumprod()
-    peak = cumulative_returns.cummax()
-    drawdown = (cumulative_returns - peak) / peak
+    peak = clean_prices.cummax()
+    drawdown = (clean_prices - peak) / peak
     max_drawdown_pct = float(drawdown.min() * 100)
 
     return {
@@ -80,43 +117,39 @@ def optimizar_portafolio_markowitz(
     returns_pivot: pd.DataFrame,
     risk_free_rate: float,
     num_portfolios: int = 5000,
-    seed: int | None = None,
+    seed: int | None = 42,
 ) -> dict:
-    """Ejecuta Monte Carlo y devuelve pesos alineados al orden real de columnas del pivot."""
+    """Ejecuta Monte Carlo vectorizado y devuelve pesos alineados al orden real del pivot."""
     clean_pivot = returns_pivot.dropna()
-    if clean_pivot.empty or clean_pivot.shape[1] < 2:
-        raise ValueError("Se necesitan al menos dos activos con retornos válidos.")
+    if clean_pivot.empty or clean_pivot.shape[1] < 2 or len(clean_pivot) < 2:
+        raise ValueError("Se necesitan al menos dos activos con historial compartido válido.")
 
     tickers_ordenados = list(clean_pivot.columns)
-    mean_returns = clean_pivot.mean() * 252
-    cov_matrix = clean_pivot.cov() * 252
+    mean_returns = clean_pivot.mean().to_numpy(dtype=float) * 252
+    cov_matrix = clean_pivot.cov().to_numpy(dtype=float) * 252
 
     rng = np.random.default_rng(seed)
-    results = np.zeros((3, num_portfolios))
-    weights_record: list[np.ndarray] = []
+    weights_matrix = rng.random((num_portfolios, len(tickers_ordenados)))
+    weights_matrix /= weights_matrix.sum(axis=1, keepdims=True)
 
-    for i in range(num_portfolios):
-        weights = rng.random(len(tickers_ordenados))
-        weights /= np.sum(weights)
-        weights_record.append(weights)
+    port_returns = weights_matrix @ mean_returns
+    port_variances = np.einsum("ij,jk,ik->i", weights_matrix, cov_matrix, weights_matrix)
+    port_vols = np.sqrt(np.maximum(port_variances, 0.0))
 
-        portfolio_return = float(np.sum(mean_returns * weights))
-        portfolio_std_dev = float(np.sqrt(np.dot(weights.T, np.dot(cov_matrix, weights))))
+    sharpe_ratios = np.divide(
+        port_returns - risk_free_rate,
+        port_vols,
+        out=np.zeros_like(port_returns),
+        where=port_vols > 0,
+    )
 
-        results[0, i] = portfolio_return
-        results[1, i] = portfolio_std_dev
-        results[2, i] = (
-            (portfolio_return - risk_free_rate) / portfolio_std_dev
-            if portfolio_std_dev > 0
-            else 0.0
-        )
-
-    max_sharpe_idx = int(np.argmax(results[2]))
+    results = np.vstack([port_returns, port_vols, sharpe_ratios])
+    max_sharpe_idx = int(np.argmax(sharpe_ratios))
     return {
         "results": results,
-        "opt_ret": float(results[0, max_sharpe_idx]),
-        "opt_vol": float(results[1, max_sharpe_idx]),
-        "opt_weights": weights_record[max_sharpe_idx],
+        "opt_ret": float(port_returns[max_sharpe_idx]),
+        "opt_vol": float(port_vols[max_sharpe_idx]),
+        "opt_weights": weights_matrix[max_sharpe_idx],
         "tickers": tickers_ordenados,
     }
 
