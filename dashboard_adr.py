@@ -352,6 +352,7 @@ if tickers:
         y="Price_Active",
         color="Ticker",
         title=f"Evolución de Precios en {currency}",
+        labels={"Date": "Fecha", "Price_Active": f"Precio ({currency})"},
     )
     st.plotly_chart(fig_price, use_container_width=True)
 
@@ -369,6 +370,7 @@ if tickers:
             title=f"Distribución de Retornos Diarios en {currency} (Zoom 98%)",
             nbins=100,
             range_x=[min_val, max_val],
+            labels={"Active_Return": "Retorno Diario"},
         )
         fig_ret.update_layout(barmode="overlay")
         fig_ret.update_traces(opacity=0.75)
@@ -477,7 +479,7 @@ if tickers:
             x="Date",
             y="Brecha_Cambiaria",
             title="Brecha Cambiaria (CCL vs Oficial)",
-            labels={"Brecha_Cambiaria": "Brecha (%)"},
+            labels={"Date": "Fecha", "Brecha_Cambiaria": "Brecha (%)"},
             color_discrete_sequence=["#ff4b4b"],
         )
         fig_brecha.update_traces(fillcolor="rgba(255, 75, 75, 0.2)")
@@ -537,6 +539,7 @@ if tickers:
                     x="Date",
                     y=col_capital,
                     title=f"Proyección de un portafolio de ${initial_capital:,.2f} {currency}",
+                    labels={"Date": "Fecha"},
                 )
                 fig_whatif.update_traces(fill="tozeroy", line_color="#00b4d8")
                 st.plotly_chart(fig_whatif, use_container_width=True)
