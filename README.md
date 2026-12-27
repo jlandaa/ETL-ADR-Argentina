@@ -39,6 +39,7 @@ flowchart TB
     subgraph ETL ["1. Pipeline ETL Defensivo (ETL_ADR_Argentina.py)"]
         direction LR
         EXT["Yahoo Finance<br/>5 años (ADRs + BYMA + Macro)"] --> TRF["Transformación<br/>CCL, Brecha, Feriados<br/>Timestamps UTC"] --> DQG{{"Data Quality Gate<br/>Sin duplicados, >0<br/>Macro y TNX OK"}}
+        DQG -.->|"Rechazado"| KEEP["Conserva última<br/>base válida"]
     end
 
     subgraph STORE ["2. Persistencia y Frescura (SQLite)"]
@@ -52,9 +53,8 @@ flowchart TB
         MET --> OUT["What-If + PDF Tear Sheet<br/>+ Webhooks Anti-SSRF"]
     end
 
-    DQG -->|"Aprobado"| DB
-    DQG -.->|"Rechazado"| KEEP["Conserva última<br/>base válida"]
-    TTL -->|"Datos vigentes"| QUANT
+    ETL -->|"Aprobado"| STORE
+    STORE -->|"Datos vigentes"| QUANT
 
     classDef etlStyle fill:#dbeafe,stroke:#1f6feb,stroke-width:2px,color:#111827
     classDef gateStyle fill:#fef3c7,stroke:#d97706,stroke-width:2px,color:#111827
